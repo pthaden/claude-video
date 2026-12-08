@@ -12,7 +12,7 @@ import threading
 import time
 from pathlib import Path
 
-from config import ConfigError, get_config, positive_number
+from config import CONFIG_FILE, ConfigError, get_config, positive_number, read_env_file
 from runtime import diagnostic
 from transcribe import normalize_segments
 
@@ -52,26 +52,46 @@ def executable_path(cfg: dict, *, require_ready=True) -> Path:
     return executable
 
 
-def command(executable: Path, audio: Path, output: Path, cfg: dict) -> list[str]:
+DIARIZE_MODEL = 'pyannote/speaker-diarization-community-1'
+
+
+def load_hf_token() -> str | None:
+    """Environment, then the user config; never logged or placed in argv."""
+    value = os.environ.get('HF_TOKEN', '').strip() or read_env_file().get('HF_TOKEN', '').strip()
+    return value or None
+
+
+def command(executable: Path, audio: Path, output: Path, cfg: dict, *, diarize: bool = False,
+            speakers: int | None = None) -> list[str]:
     cmd = [str(executable), str(audio.resolve()), '--model', cfg['whisperx_model'],
            '--device', cfg['whisperx_device'], '--compute_type', cfg['whisperx_compute_type'],
            '--batch_size', str(cfg['whisperx_batch_size']), '--output_dir', str(output.resolve()),
-           '--output_format', 'json', '--task', 'transcribe', '--no_align', '--vad_method', 'silero', '--verbose', 'False']
+           '--output_format', 'json', '--task', 'transcribe', '--vad_method', 'silero', '--verbose', 'False']
+    if not diarize:
+        cmd.append('--no_align')
     if cfg['whisperx_language']:
         cmd += ['--language', cfg['whisperx_language']]
+    if diarize:
+        # Alignment splits VAD chunks (up to 30 s) into sentences with word times, so speaker
+        # turns land on the right lines. The token travels via HF_TOKEN, not argv.
+        cmd += ['--diarize', '--diarize_model', DIARIZE_MODEL]
+        if speakers:
+            cmd += ['--min_speakers', str(speakers), '--max_speakers', str(speakers)]
     return cmd
 
 
-def child_env() -> dict[str, str]:
+def child_env(hf_token: str | None = None) -> dict[str, str]:
     env = dict(os.environ)
     env.update(PYTHONIOENCODING='utf-8', PYTHONWARNINGS='ignore', PYANNOTE_METRICS_ENABLED='0')
+    if hf_token:
+        env['HF_TOKEN'] = hf_token
     return env
 
 
-def run_inference(cmd: list[str], timeout: float | None = None) -> None:
+def run_inference(cmd: list[str], timeout: float | None = None, hf_token: str | None = None) -> None:
     """Stream bounded byte diagnostics while enforcing an optional wall-clock timeout."""
     try:
-        process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=child_env())
+        process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=child_env(hf_token))
     except OSError as exc:
         raise SystemExit(f'WhisperX executable is not runnable ({type(exc).__name__}); rerun setup.py --install-whisperx.') from None
     messages = queue.Queue(maxsize=64)
@@ -120,22 +140,35 @@ def run_inference(cmd: list[str], timeout: float | None = None) -> None:
     if process.returncode != 0:
         detail = diagnostic(tail)
         lower = tail.decode('utf-8', errors='replace').lower()
-        if any(token in lower for token in ('out of memory', 'bad_alloc', 'cuda', 'cudnn', 'cublas')) or process.returncode in (-9, 137):
+        if '--diarize' in cmd and any(token in lower for token in ('gated', '401', '403', 'unauthorized', 'access to model', 'token')):
+            hint = (f'Diarization model access failed. Accept the terms at https://huggingface.co/{DIARIZE_MODEL} '
+                    'with the account that owns HF_TOKEN, and check the token is valid (read access).')
+        elif any(token in lower for token in ('out of memory', 'bad_alloc', 'cuda', 'cudnn', 'cublas')) or process.returncode in (-9, 137):
             hint = 'Memory or device failure; use cpu/int8, a smaller model, or lower batch size. Small needs at least 8 GB system RAM.'
         elif any(token in lower for token in ('huggingface', 'connection', 'offline', 'download', 'localentrynotfound')):
             hint = 'Model download/cache failure; reconnect and rerun setup.py --install-whisperx to warm the caches.'
         else:
             hint = 'Check the error below and rerun setup.py --install-whisperx if dependencies are broken.'
+        if hint.startswith('Diarization model access failed'):
+            raise SystemExit(f'WhisperX failed (exit {process.returncode}). {hint}')  # Traceback adds nothing.
         raise SystemExit(f'WhisperX failed (exit {process.returncode}). {hint}\n{detail}')
 
 
-def transcribe_audio(audio: Path, cfg=None, *, require_ready=True):
+def transcribe_audio(audio: Path, cfg=None, *, require_ready=True, diarize=False, speakers=None):
     cfg = settings(cfg)
     executable = executable_path(cfg, require_ready=require_ready)
-    print(f"[watch] local WhisperX {cfg['whisperx_model']} transcription; CPU runs may take several minutes.", file=sys.stderr, flush=True)
+    hf_token = None
+    if diarize:
+        hf_token = load_hf_token()
+        if not hf_token:
+            raise SystemExit(f'Diarization needs a Hugging Face token: add HF_TOKEN=... to {CONFIG_FILE} '
+                             f'and accept the model terms at https://huggingface.co/{DIARIZE_MODEL}.')
+    label = ' + speaker diarization' if diarize else ''
+    print(f"[watch] local WhisperX {cfg['whisperx_model']} transcription{label}; CPU runs may take several minutes.", file=sys.stderr, flush=True)
     with tempfile.TemporaryDirectory(prefix='watch-whisperx-', dir=audio.parent) as temporary:
         output = Path(temporary)
-        run_inference(command(executable, audio, output, cfg), cfg['whisperx_timeout'])
+        run_inference(command(executable, audio, output, cfg, diarize=diarize, speakers=speakers),
+                      cfg['whisperx_timeout'], hf_token)
         try:
             data = json.loads((output / f'{audio.stem}.json').read_text(encoding='utf-8'))
             segments = normalize_segments(data)

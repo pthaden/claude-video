@@ -40,7 +40,11 @@ def normalize_segments(data: object) -> Segments:
                 or start < previous or not isinstance(text, str) or not text.strip()):
             raise ValueError('invalid segment timestamps or text')
         previous = start
-        out.append({'start': round(start, 6), 'end': round(end, 6), 'text': text.strip()})
+        item = {'start': round(start, 6), 'end': round(end, 6), 'text': text.strip()}
+        speaker = segment.get('speaker')
+        if isinstance(speaker, str) and speaker.strip():
+            item['speaker'] = speaker.strip()
+        out.append(item)
     out.no_speech = not out
     return out
 
@@ -103,7 +107,10 @@ def filter_range(segments: list[dict], start_seconds: float | None, end_seconds:
 
 
 def format_transcript(segments: list[dict]) -> str:
-    return '\n'.join(f"[{int(s['start']) // 60:02d}:{int(s['start']) % 60:02d}] {s['text']}" for s in segments)
+    def line(s):
+        who = f"{s['speaker']}: " if s.get('speaker') else ''
+        return f"[{int(s['start']) // 60:02d}:{int(s['start']) % 60:02d}] {who}{s['text']}"
+    return '\n'.join(line(s) for s in segments)
 
 
 if __name__ == '__main__':

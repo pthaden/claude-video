@@ -141,6 +141,57 @@ def validate_controls(resolution, max_frames, start_seconds, end_seconds, fps=No
         raise SystemExit("--fps must be finite and greater than zero")
 
 
+SHEET_COLS = 6
+SHEET_ROWS = 5
+SHEET_TILE_WIDTH = 320
+
+
+def _concat_quote(path: Path) -> str:
+    return "'" + str(path).replace("'", "'\\''") + "'"
+
+
+def build_contact_sheets(frames: list[dict], out_dir: Path, *, aspect: float | None = None,
+                         cols: int = SHEET_COLS, rows: int = SHEET_ROWS,
+                         tile_width: int = SHEET_TILE_WIDTH) -> list[dict]:
+    """Tile chronological frames into grid JPEGs, ``cols x rows`` frames per sheet.
+
+    One image gives an overview of the whole run (cheap to view, easy to embed
+    in notes). Tiles have no burned-in labels (many FFmpeg builds lack
+    drawtext), so each sheet reports the time range and frame count it covers.
+    """
+    if not frames:
+        return []
+    if cols < 1 or rows < 1 or tile_width < 16:
+        raise SystemExit("Contact sheet grid must be at least 1x1 with tiles 16px wide.")
+    ratio = aspect if aspect and math.isfinite(aspect) and aspect > 0 else 16 / 9
+    tile_height = max(2, int(round(tile_width / ratio / 2)) * 2)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for existing in out_dir.glob("contact-sheet-*.jpg"):
+        existing.unlink()
+    per_sheet = cols * rows
+    chunks = [frames[i:i + per_sheet] for i in range(0, len(frames), per_sheet)]
+    sheets = []
+    for number, chunk in enumerate(chunks, 1):
+        listing = out_dir / f"contact-sheet-{number:02d}.ffconcat"
+        listing.write_text("ffconcat version 1.0\n" + "".join(
+            f"file {_concat_quote(Path(f['path']).resolve())}\nduration 1\n" for f in chunk), encoding="utf-8")
+        used_rows = math.ceil(len(chunk) / cols)
+        used_cols = cols if used_rows > 1 else len(chunk)
+        path = out_dir / f"contact-sheet-{number:02d}.jpg"
+        vf = (f"scale={tile_width}:{tile_height}:force_original_aspect_ratio=decrease,"
+              f"pad={tile_width}:{tile_height}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,"
+              f"tile={used_cols}x{used_rows}:padding=4:margin=4:color=white")
+        result = run_text(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0",
+                           "-i", str(listing), "-vf", vf, "-frames:v", "1", "-q:v", "3", str(path)], timeout=120)
+        listing.unlink(missing_ok=True)
+        if result.returncode != 0 or not path.is_file():
+            raise SystemExit(f"ffmpeg contact sheet failed: {diagnostic(result.stderr)}")
+        sheets.append({"path": str(path), "frame_count": len(chunk),
+                       "start_seconds": chunk[0]["timestamp_seconds"], "end_seconds": chunk[-1]["timestamp_seconds"],
+                       "grid": f"{used_cols}x{used_rows}"})
+    return sheets
+
+
 def _emitted_frames(files, stderr, offset, reason):
     try:
         stamps = [float(m.group(1)) for m in SHOWINFO_TS_RE.finditer(stderr)]

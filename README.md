@@ -1,5 +1,7 @@
 # /watch
 
+> **Fork note:** this is [pthaden/claude-video](https://github.com/pthaden/claude-video), a fork of [bradautomates/claude-video](https://github.com/bradautomates/claude-video) adding `--contact-sheet`, `--diarize`, and selective frame reading. See `CHANGELOG.md` (0.3.2-pthaden.1).
+
 Give an agent video evidence: a URL or local file becomes timestamped frames and a transcript. Install it in Claude Code (the desktop app, VS Code, or a terminal), or use it with Codex and other [Agent Skills](https://agentskills.io) hosts. Native captions come first; optional local WhisperX or Groq/OpenAI transcription handles videos without captions.
 
 ## Choose your app

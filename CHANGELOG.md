@@ -2,6 +2,13 @@
 
 All notable changes to `/watch` are documented here.
 
+## [0.3.2-pthaden.1] — 2026-12-08 (fork: pthaden/claude-video)
+
+### Added
+- `--contact-sheet`: tiles the selected frames into 6x5 grid JPEGs (320px tiles), listed with each sheet's time range, for a one-image overview or for embedding in saved notes.
+- `--diarize` / `--speakers N`: speaker labels via local WhisperX + `pyannote/speaker-diarization-community-1`. Ignores native captions so every segment gets a speaker; `HF_TOKEN` is read from the environment or `~/.config/watch/.env` and passed to the child via the environment, never argv. Diarized runs enable word alignment so speaker turns split at sentence level instead of 30-second VAD chunks.
+- SKILL.md: selective frame reading (transcript-matched moments for questions; an ~8-frame spread or contact sheets for summaries), speaker-name mapping guidance, and a "Saving notes about a video" section.
+
 ## [0.3.2] — 2026-09-25
 
 ### Changed

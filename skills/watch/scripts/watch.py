@@ -20,7 +20,7 @@ sys.path.insert(0, str(SCRIPT_DIR))
 from config import ConfigError, frame_cap, get_config, load_gemini_key, resolve_engine  # noqa: E402
 import gemini  # noqa: E402
 from download import download, fetch_captions, is_url, auth_args  # noqa: E402
-from frames import MAX_FPS, auto_fps, auto_fps_focus, extract_at_timestamps, extract_keyframes, extract_scene_or_uniform, format_time, get_metadata, merge_frames, parse_time, parse_timestamps, validate_controls  # noqa: E402
+from frames import MAX_FPS, auto_fps, build_contact_sheets, auto_fps_focus, extract_at_timestamps, extract_keyframes, extract_scene_or_uniform, format_time, get_metadata, merge_frames, parse_time, parse_timestamps, validate_controls  # noqa: E402
 from transcribe import filter_range, format_transcript, parse_vtt  # noqa: E402
 from whisper import load_api_key, transcribe_video  # noqa: E402
 from runtime import configure_stdio  # noqa: E402
@@ -33,7 +33,8 @@ LOCAL_ONLY_FLAGS = (("--detail", "detail"), ("--fps", "fps"), ("--max-frames", "
 def run_gemini(args, config, key, start_sec, end_sec, auth) -> int:
     """Google watches the video. No captions, frames, or Whisper; no fallback on failure."""
     ignored = [flag for flag, name in LOCAL_ONLY_FLAGS if getattr(args, name) is not None]
-    ignored += [flag for flag, on in (("--no-whisper", args.no_whisper), ("--no-dedup", args.no_dedup)) if on]
+    ignored += [flag for flag, on in (("--no-whisper", args.no_whisper), ("--no-dedup", args.no_dedup),
+                                      ("--contact-sheet", args.contact_sheet), ("--diarize", args.diarize)) if on]
     clip = (start_sec, end_sec) if start_sec is not None or end_sec is not None else None
     uploaded, warning, result, error, sent, work = None, None, None, None, "URL sent to Google", None
     try:
@@ -135,6 +136,20 @@ def main() -> int:
         help="Disable near-duplicate frame removal. Keeps visually identical "
              "frames (static screen recordings, held slides) instead of collapsing them.",
     )
+    ap.add_argument(
+        "--contact-sheet",
+        action="store_true",
+        help="Also tile the selected frames into grid JPEGs (6x5 per sheet) for a one-image overview "
+             "or for embedding in saved notes.",
+    )
+    ap.add_argument(
+        "--diarize",
+        action="store_true",
+        help="Label speakers (SPEAKER_00, SPEAKER_01, ...) using local WhisperX + pyannote. Ignores native "
+             "captions and transcribes locally; needs HF_TOKEN in ~/.config/watch/.env.",
+    )
+    ap.add_argument("--speakers", type=int, default=None,
+                    help="With --diarize: the known number of speakers (improves accuracy).")
     ap.add_argument("--sub-lang", default=None, help="Exact caption language preference (default auto/native)")
     cookies = ap.add_mutually_exclusive_group()
     cookies.add_argument("--cookies", default=None, help="Explicit cookie file (yt-dlp may update this jar)")
@@ -147,6 +162,10 @@ def main() -> int:
     args = ap.parse_args()
     if args.no_whisper and args.whisper:
         ap.error("--no-whisper conflicts with --whisper")
+    if args.diarize and (args.no_whisper or args.whisper in ("groq", "openai")):
+        ap.error("--diarize runs local WhisperX; it conflicts with --no-whisper and --whisper groq/openai")
+    if args.speakers is not None and (not args.diarize or args.speakers < 1):
+        ap.error("--speakers needs --diarize and a positive count")
 
     config = get_config(backend_override="none" if args.no_whisper else args.whisper)
     detail = args.detail or config["detail"]
@@ -155,7 +174,7 @@ def main() -> int:
     start_sec, end_sec = parse_time(args.start), parse_time(args.end)
     validate_controls(args.resolution, max_frames, start_sec, end_sec, args.fps)
     cue_timestamps = parse_timestamps(args.timestamps)
-    backend_choice = "none" if args.no_whisper else args.whisper or config["whisper_backend"]
+    backend_choice = "whisperx" if args.diarize else "none" if args.no_whisper else args.whisper or config["whisper_backend"]
     cookies_file = args.cookies if args.cookies is not None else (None if args.cookies_from_browser else config["cookies_file"])
     cookies_browser = args.cookies_from_browser if args.cookies_from_browser is not None else (None if args.cookies else config["cookies_from_browser"])
     auth_args(cookies_file, cookies_browser)  # Validate even before starting network work.
@@ -193,6 +212,10 @@ def main() -> int:
                                      f"{track.get('kind', 'unknown')}, {track.get('provenance', 'unknown')})")
             except (OSError, ValueError) as exc:
                 errors.append(f"Caption parsing failed: {exc}")
+    captions_ignored = False
+    if args.diarize and track_available:
+        # Captions carry no speaker labels; transcribe locally so every segment gets one.
+        all_segments, track_available, transcript_source, captions_ignored = [], False, None, True
 
     audio_only = detail == "transcript" and not cue_timestamps
     # Captions are assessed before range filtering: a quiet interval is not a missing track.
@@ -262,19 +285,30 @@ def main() -> int:
         visual_error = "No video stream; visual evidence is unavailable."
     if cue_frames:
         frames = merge_frames(frames, cue_frames)
+    sheets = []
+    if args.contact_sheet and frames:
+        try:
+            aspect = meta["width"] / meta["height"] if meta.get("width") and meta.get("height") else None
+            sheets = build_contact_sheets(frames, work / "sheets", aspect=aspect)
+        except SystemExit as exc:
+            errors.append(f"Contact sheet unavailable: {exc}")
 
     transcript_state = "missing"
     if not track_available and backend_choice != "none" and video_path and meta.get("has_audio"):
         backend, api_key = ("whisperx", None) if backend_choice == "whisperx" else load_api_key(None if backend_choice == "auto" else backend_choice)
         if backend:
             try:
-                all_segments, used_backend = transcribe_video(video_path, work / "audio.mp3", backend=backend, api_key=api_key)
+                all_segments, used_backend = transcribe_video(video_path, work / "audio.mp3", backend=backend, api_key=api_key,
+                                                              diarize=args.diarize, speakers=args.speakers)
                 gaps = getattr(all_segments, "gaps", [])
                 track_available = True
                 transcript_state = "no speech" if not all_segments else "available"
                 if used_backend == "whisperx":
                     language = config["whisperx_language"] or "auto (unverified)"
                     transcript_source = f"whisper (whisperx {config['whisperx_model']}, language {language})"
+                    if args.diarize:
+                        found = sorted({s['speaker'] for s in all_segments if s.get('speaker')})
+                        transcript_source += f", diarized: {len(found)} speaker{'s' if len(found) != 1 else ''}"
                 else:
                     transcript_source = f"whisper ({used_backend})"
             except SystemExit as exc:
@@ -350,6 +384,8 @@ def main() -> int:
         )
     else:
         print(f"- **Transcript:** {transcript_state}")
+    if captions_ignored:
+        print("- **Captions:** available but not used (--diarize transcribes locally for speaker labels)")
     if gaps:
         print("- **Transcript status:** partial; missing intervals:")
         for gap in gaps:
@@ -380,7 +416,8 @@ def main() -> int:
         print(f"Frames live at: `{work / 'frames'}`")
         print()
         print(
-            "**Read each frame path below with the Read tool to view the image.** "
+            "**View frames selectively with the Read tool** (see SKILL.md: transcript-matched moments for a "
+            "question; an ~8-frame spread, or the contact sheets, for a summary). "
             "Frames are in chronological order; `t=MM:SS` is the absolute timestamp in the source video."
         )
         print()
@@ -391,6 +428,15 @@ def main() -> int:
             )
     else:
         print("_No frames extracted._")
+    if sheets:
+        print()
+        print("## Contact sheets")
+        print()
+        print("Each sheet tiles frames left-to-right, top-to-bottom in the order listed above (no labels on tiles).")
+        print()
+        for sheet in sheets:
+            print(f"- `{sheet['path']}` ({sheet['frame_count']} frames, grid {sheet['grid']}, "
+                  f"t={format_time(sheet['start_seconds'])} → {format_time(sheet['end_seconds'])})")
 
     print()
     print("## Transcript")

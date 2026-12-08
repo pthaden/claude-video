@@ -349,6 +349,8 @@ def transcribe_video(
     audio_out: Path,
     backend: str | None = None,
     api_key: str | None = None,
+    diarize: bool = False,
+    speakers: int | None = None,
 ) -> tuple[list[dict], str]:
     """Run the full flow: extract audio → upload → parse segments.
 
@@ -356,11 +358,13 @@ def transcribe_video(
     """
     if api_key is not None and backend is None:
         raise SystemExit("An API key requires an explicit groq or openai backend.")
+    if diarize and backend != "whisperx":
+        raise SystemExit("Speaker diarization is only available with the local whisperx backend.")
     if backend == "whisperx":
         if api_key is not None:
             raise SystemExit("WhisperX does not accept an API key.")
         from local_whisperx import transcribe_audio
-        segments = transcribe_audio(extract_audio(video_path, audio_out))
+        segments = transcribe_audio(extract_audio(video_path, audio_out), diarize=diarize, speakers=speakers)
         return segments, "whisperx"
     if backend not in (None, "groq", "openai"):
         raise SystemExit("Unknown transcription backend.")
